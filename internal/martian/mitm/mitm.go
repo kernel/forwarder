@@ -48,8 +48,9 @@ var MaxSerialNumber = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 159), big
 // is built. The zero value is the default: an RSA key, and the CA certificate
 // sent after the leaf.
 type LeafOptions struct {
-	// ECDSA signs the handshake with a P-256 key instead of RSA 2048, which
-	// costs the proxy about a tenth of the CPU per handshake.
+	// ECDSA gives the leaf a P-256 key instead of RSA 2048. The proxy signs
+	// every full handshake with the leaf key, and the P-256 signature is the
+	// cheaper one to produce by a wide margin.
 	ECDSA bool
 	// OmitCA sends the leaf alone. Use it only when every client holds the CA
 	// certificate as a trust anchor, so it has no use for a copy from the
