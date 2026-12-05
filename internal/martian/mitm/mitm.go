@@ -18,8 +18,10 @@
 package mitm
 
 import (
-	"bytes"
 	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -37,9 +39,38 @@ import (
 )
 
 // MaxSerialNumber is the upper boundary that is used to create unique serial
-// numbers for the certificate. This can be any unsigned integer up to 20
-// bytes (2^(8*20)-1).
-var MaxSerialNumber = big.NewInt(0).SetBytes(bytes.Repeat([]byte{255}, 20))
+// numbers for the certificate. RFC 5280 limits a serial number to 20 octets,
+// and DER spends a whole octet on the sign when the top bit of the first one is
+// set, so the largest value that always fits is 2^159-1.
+var MaxSerialNumber = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 159), big.NewInt(1))
+
+// LeafOptions selects how the certificate presented for one MITM'd connection
+// is built. The zero value is the default: an RSA key, and the CA certificate
+// sent after the leaf.
+type LeafOptions struct {
+	// ECDSA signs the handshake with a P-256 key instead of RSA 2048, which
+	// costs the proxy about a tenth of the CPU per handshake.
+	ECDSA bool
+	// OmitCA sends the leaf alone. Use it only when every client holds the CA
+	// certificate as a trust anchor, so it has no use for a copy from the
+	// server.
+	OmitCA bool
+}
+
+func (o LeafOptions) cacheKey(hostname string) string {
+	if o == (LeafOptions{}) {
+		return hostname
+	}
+	// A NUL cannot occur in a hostname, so these never collide with a default key.
+	key := []byte{0, '0', '0', 0}
+	if o.ECDSA {
+		key[1] = '1'
+	}
+	if o.OmitCA {
+		key[2] = '1'
+	}
+	return string(key) + hostname
+}
 
 // Config is a set of configuration values that are used to build TLS configs
 // capable of MITM.
@@ -48,6 +79,9 @@ type Config struct {
 	capriv                 any
 	priv                   *rsa.PrivateKey
 	keyID                  []byte
+	ecPriv                 *ecdsa.PrivateKey
+	ecKeyID                []byte
+	leafOptions            func(*http.Request) LeafOptions
 	validity               time.Duration
 	org                    string
 	h2Config               *h2.Config
@@ -130,28 +164,48 @@ func NewConfigWithCache(ca *x509.Certificate, privateKey any, certs Cache) (*Con
 	if err != nil {
 		return nil, err
 	}
-	pub := priv.Public()
-
-	// Subject Key Identifier support for end entity certificate.
-	// https://www.ietf.org/rfc/rfc3280.txt (section 4.2.1.2)
-	pkixpub, err := x509.MarshalPKIXPublicKey(pub)
+	keyID, err := subjectKeyID(priv.Public())
 	if err != nil {
 		return nil, err
 	}
-	h := sha256.New()
-	h.Write(pkixpub)
-	keyID := h.Sum(nil)
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	ecKeyID, err := subjectKeyID(ecPriv.Public())
+	if err != nil {
+		return nil, err
+	}
 
 	return &Config{
 		ca:       ca,
 		capriv:   privateKey,
 		priv:     priv,
 		keyID:    keyID,
+		ecPriv:   ecPriv,
+		ecKeyID:  ecKeyID,
 		validity: time.Hour,
 		org:      "Martian Proxy",
 		certs:    certs,
 		roots:    roots,
 	}, nil
+}
+
+// subjectKeyID is the Subject Key Identifier of an end entity certificate.
+// https://www.ietf.org/rfc/rfc3280.txt (section 4.2.1.2)
+func subjectKeyID(pub crypto.PublicKey) ([]byte, error) {
+	pkixpub, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.Sum256(pkixpub)
+	return h[:], nil
+}
+
+// SetLeafOptions sets a function that chooses the LeafOptions for each CONNECT
+// request. Without one every connection gets the default leaf.
+func (c *Config) SetLeafOptions(f func(connect *http.Request) LeafOptions) {
+	c.leafOptions = f
 }
 
 // SetValidity sets the validity window around the current time that the
@@ -213,6 +267,20 @@ func (c *Config) TLS(ctx context.Context) *tls.Config {
 // TLSForHost returns a *tls.Config that will generate certificates on-the-fly
 // using SNI from the connection, or fall back to the provided hostname.
 func (c *Config) TLSForHost(ctx context.Context, hostname string) *tls.Config {
+	return c.tlsForHost(ctx, hostname, LeafOptions{})
+}
+
+// TLSForConnect is TLSForHost for the host of a CONNECT request, with the
+// leaf built the way SetLeafOptions' function chooses for that request.
+func (c *Config) TLSForConnect(connect *http.Request) *tls.Config {
+	var opts LeafOptions
+	if c.leafOptions != nil {
+		opts = c.leafOptions(connect)
+	}
+	return c.tlsForHost(connect.Context(), connect.Host, opts)
+}
+
+func (c *Config) tlsForHost(ctx context.Context, hostname string, opts LeafOptions) *tls.Config {
 	nextProtos := []string{"http/1.1"}
 	if c.h2AllowedHost(hostname) {
 		nextProtos = []string{"h2", "http/1.1"}
@@ -225,7 +293,7 @@ func (c *Config) TLSForHost(ctx context.Context, hostname string) *tls.Config {
 				host = hostname
 			}
 
-			return c.cert(ctx, host)
+			return c.leafCert(ctx, host, opts)
 		},
 		NextProtos: nextProtos,
 	}
@@ -238,13 +306,18 @@ func (c *Config) h2AllowedHost(host string) bool {
 }
 
 func (c *Config) cert(ctx context.Context, hostname string) (*tls.Certificate, error) {
+	return c.leafCert(ctx, hostname, LeafOptions{})
+}
+
+func (c *Config) leafCert(ctx context.Context, hostname string, opts LeafOptions) (*tls.Certificate, error) {
 	// Remove the port if it exists.
 	host, _, err := net.SplitHostPort(hostname)
 	if err == nil {
 		hostname = host
 	}
 
-	tlsc, ok := c.certs.Get(hostname)
+	cacheKey := opts.cacheKey(hostname)
+	tlsc, ok := c.certs.Get(cacheKey)
 	if ok {
 		log.Debug(ctx, "mitm: cache hit", "hostname", hostname)
 
@@ -267,13 +340,19 @@ func (c *Config) cert(ctx context.Context, hostname string) (*tls.Certificate, e
 		return nil, err
 	}
 
+	var priv crypto.Signer = c.priv
+	keyID := c.keyID
+	if opts.ECDSA {
+		priv, keyID = c.ecPriv, c.ecKeyID
+	}
+
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName:   hostname,
 			Organization: []string{c.org},
 		},
-		SubjectKeyId:          c.keyID,
+		SubjectKeyId:          keyID,
 		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
@@ -287,7 +366,7 @@ func (c *Config) cert(ctx context.Context, hostname string) (*tls.Certificate, e
 		tmpl.DNSNames = []string{hostname}
 	}
 
-	raw, err := x509.CreateCertificate(rand.Reader, tmpl, c.ca, c.priv.Public(), c.capriv)
+	raw, err := x509.CreateCertificate(rand.Reader, tmpl, c.ca, priv.Public(), c.capriv)
 	if err != nil {
 		return nil, err
 	}
@@ -298,13 +377,17 @@ func (c *Config) cert(ctx context.Context, hostname string) (*tls.Certificate, e
 		return nil, err
 	}
 
+	chain := [][]byte{raw, c.ca.Raw}
+	if opts.OmitCA {
+		chain = chain[:1]
+	}
 	tlsc = &tls.Certificate{
-		Certificate: [][]byte{raw, c.ca.Raw},
-		PrivateKey:  c.priv,
+		Certificate: chain,
+		PrivateKey:  priv,
 		Leaf:        x509c,
 	}
 
-	c.certs.Add(hostname, tlsc)
+	c.certs.Add(cacheKey, tlsc)
 
 	return tlsc, nil
 }
