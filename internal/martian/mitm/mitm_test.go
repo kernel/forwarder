@@ -16,9 +16,14 @@ package mitm
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/asn1"
+	"fmt"
 	"net"
+	"net/http"
 	"reflect"
 	"testing"
 	"time"
@@ -205,5 +210,124 @@ func TestCert(t *testing.T) {
 
 	if got, want := x509c.IPAddresses[0], net.ParseIP("10.0.0.1"); !got.Equal(want) {
 		t.Fatalf("x509c.IPAddresses: got %v, want %v", got, want)
+	}
+}
+
+func TestLeafOptions(t *testing.T) {
+	const host = "example.com"
+
+	ca, priv, err := NewAuthority("martian.proxy", "Martian Authority", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewAuthority(): got %v, want no error", err)
+	}
+	c, err := NewConfig(ca, priv)
+	if err != nil {
+		t.Fatalf("NewConfig(): got %v, want no error", err)
+	}
+	// The CONNECT request's header picks the leaf, the way an embedding proxy
+	// would pick it from what it knows about the client.
+	c.SetLeafOptions(func(connect *http.Request) LeafOptions {
+		switch connect.Header.Get("X-Leaf") {
+		case "ecdsa":
+			return LeafOptions{ECDSA: true}
+		case "ecdsa-alone":
+			return LeafOptions{ECDSA: true, OmitCA: true}
+		case "rsa-alone":
+			return LeafOptions{OmitCA: true}
+		}
+		return LeafOptions{}
+	})
+
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+
+	tests := []struct {
+		leaf      string
+		wantECDSA bool
+		wantChain int
+	}{
+		{leaf: "", wantChain: 2},
+		{leaf: "ecdsa", wantECDSA: true, wantChain: 2},
+		{leaf: "ecdsa-alone", wantECDSA: true, wantChain: 1},
+		{leaf: "rsa-alone", wantChain: 1},
+	}
+	leaves := map[string]*x509.Certificate{}
+	for _, tt := range tests {
+		t.Run("leaf="+tt.leaf, func(t *testing.T) {
+			connect, err := http.NewRequest(http.MethodConnect, "//"+host+":443", http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			connect.Host = host + ":443"
+			connect.Header.Set("X-Leaf", tt.leaf)
+
+			// A full handshake against a client that trusts only the CA: the
+			// leaf must verify whether or not the CA certificate was sent.
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+			defer serverConn.Close()
+			server := tls.Server(serverConn, c.TLSForConnect(connect))
+			go server.Handshake() //nolint:errcheck // the client side reports a failed handshake
+			client := tls.Client(clientConn, &tls.Config{ServerName: host, RootCAs: roots})
+			if err := client.Handshake(); err != nil {
+				t.Fatalf("client.Handshake(): got %v, want no error", err)
+			}
+
+			peer := client.ConnectionState().PeerCertificates
+			if got := len(peer); got != tt.wantChain {
+				t.Errorf("certificates sent: got %d, want %d", got, tt.wantChain)
+			}
+			_, isECDSA := peer[0].PublicKey.(*ecdsa.PublicKey)
+			if isECDSA != tt.wantECDSA {
+				t.Errorf("ECDSA leaf key: got %t, want %t", isECDSA, tt.wantECDSA)
+			}
+			if tt.wantECDSA && peer[0].PublicKey.(*ecdsa.PublicKey).Curve != elliptic.P256() {
+				t.Error("leaf key curve: want P-256")
+			}
+			leaves[tt.leaf] = peer[0]
+
+			// The next connection with the same options reuses the leaf.
+			again, err := c.TLSForConnect(connect).GetCertificate(&tls.ClientHelloInfo{ServerName: host})
+			if err != nil {
+				t.Fatalf("GetCertificate(): got %v, want no error", err)
+			}
+			if !again.Leaf.Equal(peer[0]) {
+				t.Error("second connection with the same options: got a new leaf, want the cached one")
+			}
+		})
+	}
+	// Each combination has its own cache entry for the host.
+	for a, la := range leaves {
+		for b, lb := range leaves {
+			if a != b && la.Equal(lb) {
+				t.Errorf("leaf %q and leaf %q share a certificate", a, b)
+			}
+		}
+	}
+}
+
+func TestSerialNumberFitsRFC5280(t *testing.T) {
+	ca, priv, err := NewAuthority("martian.proxy", "Martian Authority", 24*time.Hour)
+	if err != nil {
+		t.Fatalf("NewAuthority(): got %v, want no error", err)
+	}
+	c, err := NewConfig(ca, priv)
+	if err != nil {
+		t.Fatalf("NewConfig(): got %v, want no error", err)
+	}
+	// A serial number is a DER INTEGER, which gains a sign octet when the top
+	// bit of the value is set: half of all 160-bit values need 21 octets.
+	for i := range 200 {
+		tlsc, err := c.cert(context.Background(), fmt.Sprintf("host-%d.example.com", i))
+		if err != nil {
+			t.Fatalf("c.cert(): got %v, want no error", err)
+		}
+		der, err := asn1.Marshal(tlsc.Leaf.SerialNumber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(der) - 2; got > 20 {
+			t.Fatalf("serial number of leaf %d: got %d octets, want at most 20", i, got)
+		}
 	}
 }
