@@ -344,8 +344,12 @@ func (c *Config) leafCert(ctx context.Context, hostname string, opts LeafOptions
 
 	var priv crypto.Signer = c.priv
 	keyID := c.keyID
+	// keyEncipherment applies only to RSA keys (RFC 5480), so an ECDSA leaf
+	// carries digitalSignature alone.
+	keyUsage := x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment
 	if opts.ECDSA {
 		priv, keyID = c.ecPriv, c.ecKeyID
+		keyUsage = x509.KeyUsageDigitalSignature
 	}
 
 	tmpl := &x509.Certificate{
@@ -355,7 +359,7 @@ func (c *Config) leafCert(ctx context.Context, hostname string, opts LeafOptions
 			Organization: []string{c.org},
 		},
 		SubjectKeyId:          keyID,
-		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		KeyUsage:              keyUsage,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		NotBefore:             time.Now().Add(-c.validity),

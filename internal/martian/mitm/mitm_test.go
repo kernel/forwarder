@@ -284,6 +284,13 @@ func TestLeafOptions(t *testing.T) {
 			if tt.wantECDSA && peer[0].PublicKey.(*ecdsa.PublicKey).Curve != elliptic.P384() {
 				t.Error("leaf key curve: want P-384")
 			}
+			wantUsage := x509.KeyUsageDigitalSignature
+			if !tt.wantECDSA {
+				wantUsage |= x509.KeyUsageKeyEncipherment
+			}
+			if got := peer[0].KeyUsage; got != wantUsage {
+				t.Errorf("leaf key usage: got %v, want %v", got, wantUsage)
+			}
 			leaves[tt.leaf] = peer[0]
 
 			// The next connection with the same options reuses the leaf.
