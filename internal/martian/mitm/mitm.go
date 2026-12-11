@@ -48,9 +48,10 @@ var MaxSerialNumber = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 159), big
 // is built. The zero value is the default: an RSA key, and the CA certificate
 // sent after the leaf.
 type LeafOptions struct {
-	// ECDSA gives the leaf a P-256 key instead of RSA 2048. The proxy signs
-	// every full handshake with the leaf key, and the P-256 signature is the
-	// cheaper one to produce by a wide margin.
+	// ECDSA gives the leaf a P-384 key instead of RSA 2048. The proxy signs
+	// every full handshake with the leaf key, and the P-384 signature is the
+	// cheaper one to produce by a wide margin. P-384 rather than P-256, which
+	// Chrome is moving away from.
 	ECDSA bool
 	// OmitCA sends the leaf alone. Use it only when every client holds the CA
 	// certificate as a trust anchor, so it has no use for a copy from the
@@ -169,7 +170,7 @@ func NewConfigWithCache(ca *x509.Certificate, privateKey any, certs Cache) (*Con
 	if err != nil {
 		return nil, err
 	}
-	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}

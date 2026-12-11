@@ -281,8 +281,8 @@ func TestLeafOptions(t *testing.T) {
 			if isECDSA != tt.wantECDSA {
 				t.Errorf("ECDSA leaf key: got %t, want %t", isECDSA, tt.wantECDSA)
 			}
-			if tt.wantECDSA && peer[0].PublicKey.(*ecdsa.PublicKey).Curve != elliptic.P256() {
-				t.Error("leaf key curve: want P-256")
+			if tt.wantECDSA && peer[0].PublicKey.(*ecdsa.PublicKey).Curve != elliptic.P384() {
+				t.Error("leaf key curve: want P-384")
 			}
 			leaves[tt.leaf] = peer[0]
 
