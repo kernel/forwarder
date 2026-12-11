@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/saucelabs/forwarder/internal/martian/mitm"
@@ -23,7 +24,17 @@ type MITMConfig struct {
 	Validity     time.Duration
 	CacheSize    uint32
 	CacheTTL     time.Duration
+
+	// LeafOptions, when set, chooses per CONNECT request how the leaf
+	// certificate for that connection is built. Nil keeps the default for
+	// every connection: an RSA 2048 key, and the CA certificate sent after
+	// the leaf.
+	LeafOptions func(connect *http.Request) MITMLeafOptions
 }
+
+// MITMLeafOptions selects how the certificate presented for one MITM'd
+// connection is built.
+type MITMLeafOptions = mitm.LeafOptions
 
 func DefaultMITMConfig() *MITMConfig {
 	cc := mitm.DefaultCacheConfig()
@@ -75,6 +86,9 @@ func newMartianMITMConfig(c *MITMConfig) (*mitm.Config, error) {
 	}
 	cfg.SetOrganization(c.Organization)
 	cfg.SetValidity(c.Validity)
+	if c.LeafOptions != nil {
+		cfg.SetLeafOptions(c.LeafOptions)
+	}
 
 	return cfg, nil
 }
